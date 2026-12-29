@@ -9,16 +9,10 @@
    alphaBeta  — negamax + alpha-beta pruning
    pvs        — principal-variation search (NegaScout)
    idab       — iterative-deepening alpha-beta (uses alphaBeta)
+   mateSearch — deepening alpha-beta preferring fast wins and slow losses
 
    All depth-bounded, deterministic, no FFI/clock/randomness.
    Safe with MLton 32-bit int: INF = 10^6.
-
-   Mate scores
-   -----------
-   A score beyond +-mateBound is a forced win or loss. Its magnitude shrinks
-   by 1 for each ply it is backed up, so a win n plies away scores INF - n and
-   the search prefers the fastest win and the slowest loss. Other scores are
-   backed up unchanged.
 *)
 
 functor GameTreeSearch (G : GAME) : GAME_SEARCH =
@@ -27,32 +21,6 @@ struct
   type move  = G.move
 
   val INF = 1000000
-  val mateBound = INF - 1000
-
-  (* The score of a node, from the score its child reports. *)
-  fun backUp c =
-    if c > mateBound then ~ (c - 1)
-    else if c < ~mateBound then ~ (c + 1)
-    else ~ c
-
-  (* A bound of the search window as the child sees it, so that comparing the
-     child's score with `childBound w` is comparing `backUp` of it with w: the
-     magnitude of a mate bound grows by 1 on the way down. It saturates at the
-     largest int. `~mateBound` and `mateBound` themselves are reached both from
-     an unchanged score and from a shrunk one, so which side they fall on
-     depends on whether the bound is the child's alpha or its beta. *)
-  fun grow n =
-    case Int.maxInt of
-      SOME m => if n >= m then m else n + 1
-    | NONE => n + 1
-  fun childAlpha beta =
-    if beta <= ~mateBound then grow (~ beta)
-    else if beta > mateBound then ~ (grow beta)
-    else ~ beta
-  fun childBeta alpha =
-    if alpha >= mateBound then ~ (grow alpha)
-    else if alpha < ~mateBound then grow (~ alpha)
-    else ~ alpha
 
   (* ------------------------------------------------------------------ *)
   (* Plain negamax — the reference oracle.                               *)
@@ -61,7 +29,7 @@ struct
     then (G.eval state, NONE)
     else
       let
-        fun score m = backUp (#1 (negamax (depth - 1) (G.apply state m)))
+        fun score m = ~ (#1 (negamax (depth - 1) (G.apply state m)))
         fun loop [] best bm = (best, bm)
           | loop (m :: ms) best bm =
               let val s = score m
@@ -84,8 +52,7 @@ struct
     else
       let
         fun score a m =
-          backUp (#1 (alphaBeta (depth - 1) (childAlpha beta) (childBeta a)
-                                (G.apply state m)))
+          ~ (#1 (alphaBeta (depth - 1) (~beta) (~a) (G.apply state m)))
         fun loop [] a best bm = (best, bm)
           | loop (m :: ms) a best bm =
               let val s = score a m
@@ -121,8 +88,7 @@ struct
         val ms = G.moves state
         (* score of move m searched with window (lo, hi) *)
         fun score lo hi m =
-          backUp (#1 (pvs (depth - 1) (childAlpha hi) (childBeta lo)
-                          (G.apply state m)))
+          ~ (#1 (pvs (depth - 1) (~hi) (~lo) (G.apply state m)))
         fun loop [] a best bm = (best, bm)
           | loop (m :: ms2) a best bm =
               let
@@ -158,7 +124,10 @@ struct
   (* ------------------------------------------------------------------ *)
   (* Iterative-deepening alpha-beta.  The window is every int, so no score
      can cut off at the root, whatever the range of G.eval.              *)
-  val top = getOpt (Int.maxInt, INF)
+  val top =
+    case Int.maxInt of
+      SOME m => m
+    | NONE => INF * INF * INF
 
   fun idab maxDepth state =
     let
@@ -169,8 +138,76 @@ struct
       iter 1
     end
 
+  (* ------------------------------------------------------------------ *)
+  (* Search that looks at the distance of a win or loss.                  *)
+
+  (* A score is (v, n): the value v and the ply n, counted from the root, at
+     which it was evaluated. Two wins (v >= INF) compare by the smaller n
+     first, two losses by the larger n; everything else compares by v. The
+     negation of (v, n) is (~v, n), which reverses this order. *)
+  fun decided v = v >= INF orelse v <= ~INF
+
+  fun better ((v1, n1), (v2, n2)) =
+    if n1 <> n2 andalso v1 >= INF andalso v2 >= INF then n1 < n2
+    else if n1 <> n2 andalso v1 <= ~INF andalso v2 <= ~INF then n1 > n2
+    else v1 > v2
+
+  fun negate (v, n) = (~v, n)
+
+  (* Fail-soft alpha-beta over such scores; a bound of NONE is no bound. *)
+  fun mateAB ply depth alpha beta state =
+    let
+      fun leaf () = ((G.eval state, ply), NONE)
+      fun score a m =
+        negate (#1 (mateAB (ply + 1) (depth - 1) (Option.map negate beta)
+                           (Option.map negate a) (G.apply state m)))
+      fun raises (s, NONE) = true
+        | raises (s, SOME a) = better (s, a)
+      fun cuts s =
+        case beta of
+          NONE => false
+        | SOME b => not (better (b, s))
+      fun loop [] _ best bm = (best, bm)
+        | loop (m :: ms) a best bm =
+            let
+              val s = score a m
+              val (best', bm') =
+                if better (s, best) then (s, SOME m) else (best, bm)
+            in
+              if cuts s then (s, SOME m)
+              else loop ms (if raises (s, a) then SOME s else a) best' bm'
+            end
+    in
+      if depth <= 0 orelse G.terminal state then leaf ()
+      else
+        case G.moves state of
+          [] => leaf ()
+        | (first :: rest) =>
+            let val s = score alpha first
+            in
+              if cuts s then (s, SOME first)
+              else loop rest (if raises (s, alpha) then SOME s else alpha)
+                        s (SOME first)
+            end
+    end
+
+  (* Deepen one ply at a time. A win or loss in n plies shows up at depth n and
+     no deeper search can change it, so stop there. *)
+  fun mateSearch maxDepth state =
+    let
+      fun iter d =
+        let val ((v, n), m) = mateAB 0 d NONE NONE state
+        in
+          if d >= maxDepth orelse decided v
+          then {score = v, plies = if decided v then SOME n else NONE, move = m}
+          else iter (d + 1)
+        end
+    in
+      iter 1
+    end
+
   fun bestMove depth state =
     if G.terminal state then NONE
-    else #2 (idab depth state)
+    else #move (mateSearch depth state)
 
 end
