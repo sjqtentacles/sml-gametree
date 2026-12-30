@@ -101,10 +101,124 @@ struct
     | eval _ = 0
 end
 
+(* ---- never terminal, but no moves either; eval = the state ---- *)
+structure StuckGame : GAME =
+struct
+  type state = int
+  type move  = int
+  fun hash s = s
+  fun moves _ = []
+  fun apply s _ = s
+  fun terminal _ = false
+  fun eval s = s
+end
+
+(* ---- one ply to leaves scored outside +-INF ---- *)
+structure WideGame : GAME =
+struct
+  type state = int   (* 0 = root; 1, 2 = leaves *)
+  type move  = int
+  fun hash s = s
+  fun moves 0 = [1, 2]
+    | moves _ = []
+  fun apply _ m = m
+  fun terminal s = s > 0
+  fun eval 1 = ~2000000
+    | eval 2 = ~3000000
+    | eval _ = 0
+end
+
+(* ---- the side to move at 0 can win at once (Take) or stall for ever ---- *)
+datatype stallMove = Stall | Take | Back
+structure StallGame : GAME =
+struct
+  type state = int   (* 0 = me to move, 1 = opponent to move, 2 = I won *)
+  type move  = stallMove
+  fun hash s = s
+  fun moves 0 = [Stall, Take]
+    | moves 1 = [Back]
+    | moves _ = []
+  fun apply 0 Take = 2
+    | apply 0 _    = 1
+    | apply _ _    = 0
+  fun terminal s = s = 2
+  fun eval 2 = ~1000000
+    | eval _ = 0
+end
+
+(* ---- take 1 or 2 coins, taking the last one wins ---- *)
+structure PileGame : GAME =
+struct
+  type state = int
+  type move  = int
+  fun hash n = n
+  fun moves 0 = []
+    | moves 1 = [1]
+    | moves _ = [1, 2]
+  fun apply n m = n - m
+  fun terminal n = n = 0
+  fun eval 0 = ~1000000
+    | eval _ = 0
+end
+
+(* ---- an explicit tree; a move is the index of a child ---- *)
+datatype tree = Leaf of int | Node of tree list
+structure ExplicitGame : GAME =
+struct
+  type state = tree
+  type move  = int
+  fun hash _ = 0
+  fun moves (Leaf _)  = []
+    | moves (Node ts) = List.tabulate (length ts, fn i => i)
+  fun apply (Node ts) m = List.nth (ts, m)
+    | apply t _ = t
+  fun terminal (Leaf _) = true
+    | terminal _ = false
+  fun eval (Leaf v) = v
+    | eval _ = 0
+end
+
+(* ---- pseudo-random trees with few distinct scores, many of them wins and
+   losses ---- *)
+structure RandomGame : GAME =
+struct
+  type state = int * int   (* plies left, seed below 10007 *)
+  type move  = int
+  fun hash (_, s) = s
+  fun moves (_, s) = List.tabulate (s mod 4, fn i => i)
+  fun apply (d, s) m = (d - 1, (s * 131 + m * 4001 + 17) mod 10007)
+  fun terminal (d, s) = d = 0 orelse s mod 11 = 0
+  val scores = Vector.fromList
+    [~1000000, 1000000, ~1000000, 1000000, 0, 1, ~1, 50, ~50,
+     999999, ~999999, 999000, ~999000, 2, ~2, 3, ~3]
+  fun eval (_, s) = Vector.sub (scores, s div 11 mod 17)
+end
+
+(* ---- the same trees, but a state still in play never looks decided, and no
+   score is so close to INF that the oracle below takes it for a win ---- *)
+structure MateGame : GAME =
+struct
+  open RandomGame
+  fun eval s =
+    let val v = RandomGame.eval s
+        val over = terminal s orelse null (moves s)
+    in
+      if Int.abs v < 999999 orelse (over andalso Int.abs v = 1000000) then v
+      else 7
+    end
+end
+
 (* ---- instantiate search modules ---- *)
 structure TS = GameTreeSearch(TestGame)
 structure FS = GameTreeSearch(ForceGame)
 structure CS = GameTreeSearch(CoinGame)
+structure StuckS = GameTreeSearch(StuckGame)
+structure WideS = GameTreeSearch(WideGame)
+structure StallS = GameTreeSearch(StallGame)
+structure PileS = GameTreeSearch(PileGame)
+structure ES = GameTreeSearch(ExplicitGame)
+structure RS = GameTreeSearch(RandomGame)
+structure MS = GameTreeSearch(MateGame)
 
 (* ------------------------------------------------------------------ *)
 structure Tests =
@@ -230,6 +344,122 @@ struct
       val (sab3, mab3) = TS.alphaBeta 3 (~TS.INF) TS.INF (3, 0)
       val () = checkInt "ab 3-ply agrees" (~2, sab3)
       val () = check "ab 3-ply move agrees" (m3 = mab3)
+
+      val inf = TS.INF
+
+      (* ---- no moves, although not terminal ---- *)
+      val () = section "state without moves: evaluated"
+      val () = check "negamax" (StuckS.negamax 1 7 = (7, NONE))
+      val () = check "alphaBeta" (StuckS.alphaBeta 1 (~inf) inf 7 = (7, NONE))
+      val () = check "pvs" (StuckS.pvs 1 (~inf) inf 7 = (7, NONE))
+      val () = check "bestMove" (StuckS.bestMove 3 7 = NONE)
+
+      (* ---- negative depth ---- *)
+      val () = section "negative depth: same as depth 0"
+      val () = check "negamax" (TS.negamax ~1 twoPlies = (0, NONE))
+      val () = check "alphaBeta" (TS.alphaBeta ~1 (~inf) inf twoPlies = (0, NONE))
+      val () = check "pvs" (TS.pvs ~1 (~inf) inf twoPlies = (0, NONE))
+
+      (* ---- scores outside +-INF ---- *)
+      val () = section "idab, bestMove: scores outside +-INF"
+      val () = check "idab agrees with negamax"
+                 (WideS.idab 1 0 = WideS.negamax 1 0)
+      val () = check "bestMove" (WideS.bestMove 1 0 = SOME 2)
+
+      (* ---- distance of wins and losses ---- *)
+      val () = section "mateSearch, bestMove: distance of a win"
+      val () = check "bestMove takes the immediate win instead of stalling"
+                 (StallS.bestMove 3 0 = SOME Take)
+      val () = check "mateSearch"
+                 (StallS.mateSearch 3 0
+                  = {score = inf, plies = SOME 1, move = SOME Take})
+      val () = check "other searches still score INF exactly, first move first"
+                 (List.all (fn r => r = (inf, SOME Stall))
+                    [StallS.negamax 3 0, StallS.idab 3 0,
+                     StallS.pvs 3 (~inf) inf 0, StallS.alphaBeta 3 (~inf) inf 0])
+      (* From n coins: 4 is won in 3 plies, 6 is lost in 4 and 5 is won in 3. *)
+      val () = check "pile: score and plies"
+                 (List.map (fn n => let val r = PileS.mateSearch 10 n
+                                    in (#score r, #plies r) end)
+                    [0, 1, 2, 3, 4, 5, 6]
+                  = [(~inf, SOME 0), (inf, SOME 1), (inf, SOME 1),
+                     (~inf, SOME 2), (inf, SOME 3), (inf, SOME 3),
+                     (~inf, SOME 4)])
+      (* Move 0 loses in 2 plies when the reply is the faster of its two wins;
+         move 1 holds out for 4 plies. *)
+      val lost0 = Leaf (~inf)
+      val lost2 = Node [Node [lost0]]
+      val slow = Node [Node [lost2, lost0], Node [lost2]]
+      val () = check "slowest loss against the fastest win"
+                 (ES.mateSearch 6 slow
+                  = {score = ~inf, plies = SOME 4, move = SOME 1})
+      val () = check "nothing decided within the depth"
+                 (PileS.mateSearch 3 6
+                  = {score = 0, plies = NONE, move = SOME 1})
+
+      (* ---- pseudo-random trees ---- *)
+      val () = section "pseudo-random trees"
+      val roots = List.tabulate (400, fn i => (1 + i mod 6, i * 25 + 3))
+      val () = check "alphaBeta, pvs and idab agree with negamax"
+        (List.all
+           (fn s as (d, _) =>
+              let val r = RS.negamax d s
+              in
+                RS.alphaBeta d (~inf - 1) (inf + 1) s = r
+                andalso RS.pvs d (~inf - 1) (inf + 1) s = r
+                andalso RS.idab d s = r
+              end) roots)
+      (* Oracle: plain minimax over INF - plies for a win in that many plies. *)
+      fun oracle 0 s = (MateGame.eval s, NONE)
+        | oracle d s =
+            if MateGame.terminal s then (MateGame.eval s, NONE)
+            else
+              List.foldl
+                (fn (m, (best, bm)) =>
+                   let
+                     val c = #1 (oracle (d - 1) (MateGame.apply s m))
+                     val v = if c > inf - 100 then ~ (c - 1)
+                             else if c < 100 - inf then ~ (c + 1)
+                             else ~ c
+                   in
+                     if not (isSome bm) orelse v > best then (v, SOME m)
+                     else (best, bm)
+                   end)
+                (MateGame.eval s, NONE) (MateGame.moves s)
+      val () = check "mateSearch agrees with a brute-force oracle"
+        (List.all
+           (fn s as (d, _) =>
+              List.all
+                (fn depth =>
+                   let
+                     val (v, m) = oracle depth s
+                     val {score, plies, move} = MS.mateSearch depth s
+                   in
+                     move = m andalso MS.bestMove depth s = m
+                     andalso score = #1 (MS.negamax depth s)
+                     andalso (case plies of
+                                NONE => score = v
+                              | SOME n => Int.abs v = inf - n
+                                          andalso (v > 0) = (score > 0))
+                   end) (List.tabulate (d, fn i => i + 1))) roots)
+      (* Exact inside the window, otherwise a bound on the right side. *)
+      fun sound search =
+        List.all
+          (fn (alpha, beta) =>
+             List.all
+               (fn s as (d, _) =>
+                  let
+                    val v = #1 (RS.negamax d s)
+                    val w = #1 (search d alpha beta s)
+                  in
+                    if v <= alpha then v <= w andalso w <= alpha
+                    else if v >= beta then beta <= w andalso w <= v
+                    else v = w
+                  end) roots)
+          [(0, 1), (~50, 50), (~2, 3), (999000, 999001), (~999001, ~999000),
+           (inf - 1, inf), (~inf, 1 - inf), (~inf, inf)]
+      val () = check "alphaBeta window bounds" (sound RS.alphaBeta)
+      val () = check "pvs window bounds" (sound RS.pvs)
     in
       Harness.run ()
     end

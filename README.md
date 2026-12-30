@@ -14,7 +14,8 @@ No dependencies, no FFI, no threads, no clock, no randomness. All searches are d
 | `alphaBeta` | Negamax + alpha-beta pruning; same result, faster |
 | `pvs` | Principal-variation search (NegaScout); re-searches non-PV nodes with a zero window |
 | `idab` | Iterative-deepening alpha-beta; runs depth 1..N, returns the deepest result |
-| `bestMove` | Convenience: IDAB to given depth; returns `NONE` if terminal |
+| `mateSearch` | Deepening alpha-beta that prefers the fastest win and the slowest loss, and reports the distance |
+| `bestMove` | The move of `mateSearch`; returns `NONE` if terminal |
 
 ## Usage
 
@@ -65,6 +66,8 @@ sig
   val alphaBeta : int -> int -> int -> state -> int * move option
   val pvs       : int -> int -> int -> state -> int * move option
   val idab      : int -> state -> int * move option
+  val mateSearch : int -> state
+                   -> {score : int, plies : int option, move : move option}
   val bestMove  : int -> state -> move option
 end
 
@@ -72,10 +75,22 @@ functor GameTreeSearch (G : GAME) : GAME_SEARCH
 ```
 
 The `eval` convention: at terminal positions the value should typically be
-`±INF` (= 1 000 000) to signal a win/loss. Non-terminal heuristic values
-should be in a smaller range so depth-to-mate can be read off the score.
-`bestMove` always returns `SOME move` for non-terminal positions (the least-bad
-move if every child loses).
+`±INF` (= 1 000 000) to signal a win/loss. Keep non-terminal heuristic
+values strictly between `-INF` and `INF`.
+
+`negamax`, `alphaBeta`, `pvs` and `idab` back scores up unchanged, so every
+forced win scores `INF` whatever its length, and the first of several equal
+moves is returned. `mateSearch` also looks at the distance: it prefers the
+fastest win and the slowest loss, and `plies` is the distance to it (`NONE` if
+nothing is decided within the depth). `bestMove` returns its move, so it does not
+stall in a won game. It is `SOME move` for every non-terminal position that has
+a move (the one that holds out longest if every child loses).
+
+`alphaBeta` and `pvs` agree with `negamax` when the result lies strictly inside
+the window they are given; `(~INF, INF)` is wide enough when `eval` stays within
+`±INF`. `idab` uses an unlimited window. A depth of 0 or less evaluates the
+position without searching (`idab`, `mateSearch` and `bestMove` search at least
+one ply).
 
 ## Running `make example` prints:
 
@@ -139,14 +154,14 @@ examples/
   demo.sml        coin game + fixed tree: all four algorithms compared
 test/
   harness.sml     shared assertion harness
-  test.sml        26 deterministic checks
+  test.sml        45 deterministic checks
   entry.sml / main.sml
 tools/polybuild   Poly/ML build wrapper
 ```
 
 ## Tests
 
-**26 deterministic checks** covering:
+**45 deterministic checks** covering:
 
 - Negamax leaf eval (depth 0 calls `eval` directly)
 - 2-ply minimax with hand-computed reference value (leaves: 3 5 2 9 → root = 3)
@@ -157,6 +172,10 @@ tools/polybuild   Poly/ML build wrapper
 - `bestMove` wrapper: correct move selection and `NONE` at terminal
 - Forced-move game: single legal move throughout; depth-1 and depth-3 scores
 - Terminal-only game: eval called directly at depth 0
+- States without moves, negative depths, scores outside `±INF`
+- `mateSearch` and `bestMove`: fastest win, slowest loss, distance in plies
+- Pseudo-random trees: every search agrees with negamax, and narrow windows
+  return correct bounds
 - `INF` sanity (> 0 and > 100000)
 
 Run `make all-tests` to verify byte-identical output under both compilers.
